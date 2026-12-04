@@ -3,9 +3,8 @@ import { CollectorClient } from './collector.js';
 import { OfficialXClient } from './official-x.js';
 import { DataStore } from './store.js';
 import { AiClient } from './ai.js';
-import { SearchClient } from './search.js';
-import { StoredPost, XPost, RuntimeStatus, MonitorAccount, Evidence, SecretSettings, XSource } from './types.js';
-import { renderDailySummary, renderRealtimeText, renderReportMarkdown, WeComWebhookClient } from './wecom.js';
+import { StoredPost, XPost, RuntimeStatus, MonitorAccount, SecretSettings, XSource } from './types.js';
+import { renderDailySummary, renderTranslationText, FeishuWebhookClient } from './feishu.js';
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 const isNewer = (a: string, b?: string) => !b || BigInt(a) > BigInt(b);
@@ -18,8 +17,7 @@ export class MonitorEngine {
   private timer?: NodeJS.Timeout;
   private unofficialCollector = new CollectorClient();
   private collector?: { fetch(username: string, limit?: number, sinceId?: string): Promise<XPost[]> };
-  private search = new SearchClient();
-  private wecomWebhook?: WeComWebhookClient;
+  private feishuWebhook?: FeishuWebhookClient;
   private busy = new Set<string>();
   private status: RuntimeStatus = { running:false, collector:'unknown', configured:false, activeJobs:0 };
   constructor(private store: DataStore, private onChange: () => void) {}
@@ -45,10 +43,10 @@ export class MonitorEngine {
   async pollNow(accountId: string) { const account = this.store.getAccount(accountId); if (!account) throw new Error('账号不存在'); if (!this.status.running) await this.start(); await this.poll(account, true); }
 
   async testModel() { const s=this.store.getSettings(), secret=await this.store.getSecrets(); if(!secret.openaiApiKey) throw new Error('请先填写 API Key'); return new AiClient(s.openaiBaseUrl,secret.openaiApiKey).test(s.translationModel); }
-  async testWeComWebhook() {
+  async testFeishuWebhook() {
     const secret=await this.store.getSecrets();
-    if(!secret.wecomWebhookUrl) throw new Error('请先填写企业微信群机器人 Webhook');
-    await new WeComWebhookClient(secret.wecomWebhookUrl).test();
+    if(!secret.feishuWebhookUrl) throw new Error('请先填写飞书群机器人 Webhook');
+    await new FeishuWebhookClient(secret.feishuWebhookUrl, secret.feishuSignSecret).test();
   }
   async testCollector() {
     const secret=await this.store.getSecrets();
@@ -78,8 +76,8 @@ export class MonitorEngine {
 
   private configurePush(settings: ReturnType<DataStore['getSettings']>, secret: SecretSettings) {
     const enabled = settings.realtimeWebhookEnabled || settings.groupDailySummaryEnabled;
-    if (enabled && !secret.wecomWebhookUrl) throw new Error('已开启企业微信机器人推送，请填写 Webhook');
-    this.wecomWebhook = enabled ? new WeComWebhookClient(secret.wecomWebhookUrl) : undefined;
+    if (enabled && !secret.feishuWebhookUrl) throw new Error('已开启飞书机器人推送，请填写 Webhook');
+    this.feishuWebhook = enabled ? new FeishuWebhookClient(secret.feishuWebhookUrl, secret.feishuSignSecret) : undefined;
   }
 
   private schedule(delay = 10000) { if (!this.status.running) return; this.timer = setTimeout(() => void this.cycle().finally(() => this.schedule()), delay); }
@@ -95,7 +93,7 @@ export class MonitorEngine {
     if (this.busy.has(account.id)) return; this.busy.add(account.id); this.onChange();
     try {
       if(!this.collector) throw new Error('X 采集器尚未初始化');
-      const posts = await this.collector.fetch(account.username, 10, account.lastSeenPostId);
+      const posts = await this.collector.fetch(account.username, 30, account.lastSeenPostId);
       const accepted = posts.filter(p => this.accept(account,p));
       if (!account.lastSeenPostId) {
         const newest = accepted.sort((a,b) => Number(BigInt(b.postId)-BigInt(a.postId)))[0];
@@ -116,7 +114,7 @@ export class MonitorEngine {
   }
 
   private accept(account: MonitorAccount, post: XPost) { return post.postType === 'original' || (post.postType === 'quote' && account.includeQuotes) || (post.postType === 'reply' && account.includeReplies) || (post.postType === 'repost' && account.includeReposts); }
-  private nextPoll(account: MonitorAccount, failures=0) { const jitter=Math.floor(Math.random()*15-7); const backoff=Math.min(8,Math.max(1,2**Math.min(failures,3))); return new Date(Date.now()+(account.intervalSec+jitter)*1000*backoff).toISOString(); }
+  private nextPoll(account: MonitorAccount, failures=0) { const backoff=Math.min(8,Math.max(1,2**Math.min(failures,3))); return new Date(Date.now()+account.intervalSec*1000*backoff).toISOString(); }
 
   private async process(source: XPost) {
     const post: StoredPost = { ...source, id:randomUUID(), discoveredAt:new Date().toISOString(), status:'DISCOVERED' };
@@ -125,28 +123,17 @@ export class MonitorEngine {
     try {
       this.guardQuota(); await this.store.updatePost(post.id,{status:'TRANSLATING'});
       const translation=await this.retry(() => ai.translate(settings.translationModel,post.text),3); await this.store.countModelCall();
-      await this.store.updatePost(post.id,{translation,status:'FLASH_READY'});
-      if (settings.realtimeWebhookEnabled && this.wecomWebhook) {
-        try { await this.retry(() => this.wecomWebhook!.sendMarkdown(renderRealtimeText(this.store.getPost(post.id)!,settings.timezone)),3); await this.store.updatePost(post.id,{flashSentAt:new Date().toISOString()}); }
-        catch(error) { await this.recordPushError(post.id, '机器人实时快讯推送', error); }
+      await this.store.updatePost(post.id,{translation,status:'TRANSLATED'});
+      if (settings.realtimeWebhookEnabled && this.feishuWebhook) {
+        try {
+          await this.feishuWebhook.sendText(renderTranslationText(this.store.getPost(post.id)!,settings.timezone));
+          await this.store.updatePost(post.id,{status:'PUSHED',translationSentAt:new Date().toISOString()});
+        } catch(error) {
+          await this.recordPushError(post.id, '飞书译文推送', error);
+          await this.store.updatePost(post.id,{status:'PUSH_FAILED'});
+        }
       }
-      await this.store.updatePost(post.id,{status:'FLASH_SENT'});
-      await this.store.updatePost(post.id,{status:'SEARCHING'});
-      const searchResults = await Promise.allSettled((translation.searchQueries?.length ? translation.searchQueries : [translation.summaryZh]).slice(0,2).map(query => this.search.search(query,4)));
-      const evidence: Evidence[]=[]; const seenUrls=new Set<string>();
-      for (const result of searchResults) {
-        if (result.status === 'rejected') { await this.store.log('warn','search',result.reason instanceof Error?result.reason.message:String(result.reason)); continue; }
-        for (const item of result.value) if (!seenUrls.has(item.url)) { seenUrls.add(item.url); evidence.push(item); }
-      }
-      this.guardQuota(); await this.store.updatePost(post.id,{status:'REVIEWING'});
-      const investmentReview=await this.retry(() => ai.reviewInvestment(settings.analysisModel,translation,evidence.slice(0,8)),3); await this.store.countModelCall();
-      await this.store.updatePost(post.id,{investmentReview,status:'REPORT_READY'});
-      if (settings.realtimeWebhookEnabled && this.wecomWebhook) {
-        try { await this.retry(() => this.wecomWebhook!.sendMarkdown(renderReportMarkdown(this.store.getPost(post.id)!)),3); await this.store.updatePost(post.id,{reportSentAt:new Date().toISOString()}); }
-        catch(error) { await this.recordPushError(post.id, '机器人完整报告推送', error); }
-      }
-      await this.store.updatePost(post.id,{status:'REPORT_COMPLETE'});
-      await this.store.log('info','pipeline',`@${post.username} 帖子 ${post.postId} 已完成分析并保存完整历史`);
+      await this.store.log('info','pipeline',`@${post.username} 帖子 ${post.postId} 已翻译并保存`);
     } catch(error) { const message=error instanceof Error?error.message:String(error); await this.store.updatePost(post.id,{status:'FAILED_FINAL',error:message}); await this.store.log('error','pipeline',`帖子 ${post.postId}: ${message}`); }
     this.onChange();
   }
@@ -160,16 +147,16 @@ export class MonitorEngine {
 
   private async maybeSendDailySummary() {
     const settings=this.store.getSettings();
-    if (!settings.groupDailySummaryEnabled || !this.wecomWebhook) return;
+    if (!settings.groupDailySummaryEnabled || !this.feishuWebhook) return;
     const clock=localClock(new Date(), settings.timezone);
     const [hour,minute]=settings.dailySummaryTime.split(':').map(Number);
     if (!Number.isFinite(hour) || !Number.isFinite(minute) || clock.minutes < hour * 60 + minute || this.store.hasDailySummary(clock.date)) return;
     const posts=this.store.snapshot().posts.filter(post => localClock(new Date(post.discoveredAt), settings.timezone).date === clock.date);
     if (!posts.length) return;
     try {
-      await this.retry(() => this.wecomWebhook!.sendMarkdown(renderDailySummary(posts, clock.date)),3);
+      await this.feishuWebhook.sendText(renderDailySummary(posts, clock.date));
       await this.store.markDailySummary(clock.date);
-      await this.store.log('info','push',`${clock.date} 企业微信群每日汇总已发送，共 ${posts.length} 条`);
+      await this.store.log('info','push',`${clock.date} 飞书群每日译文汇总已发送，共 ${posts.length} 条`);
     } catch(error) {
       await this.store.log('warn','push',`每日群汇总发送失败：${error instanceof Error ? error.message : String(error)}`);
     }

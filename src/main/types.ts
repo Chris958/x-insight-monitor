@@ -5,7 +5,6 @@ export interface AppSettings {
   pollIntervalSec: number;
   openaiBaseUrl: string;
   translationModel: string;
-  analysisModel: string;
   timezone: string;
   autoStart: boolean;
   launchMinimized: boolean;
@@ -20,7 +19,8 @@ export interface AppSettings {
 
 export interface SecretSettings {
   openaiApiKey: string;
-  wecomWebhookUrl: string;
+  feishuWebhookUrl: string;
+  feishuSignSecret: string;
   xOfficialBearerToken: string;
   xCookieHeader: string;
   xAccountAlias: string;
@@ -43,7 +43,7 @@ export interface XPost {
   metrics?: { likes?: number; replies?: number; reposts?: number; views?: number };
 }
 
-export interface Translation { language: string; summaryZh: string; translatedText: string; uncertainTerms: string[]; searchQueries: string[]; }
+export interface Translation { language: string; translatedText: string; summaryZh?: string; uncertainTerms?: string[]; searchQueries?: string[]; }
 export interface Claim { id: string; type: 'FACT' | 'NUMERIC_FACT' | 'OPINION' | 'PREDICTION' | 'OTHER'; claim: string; metric: string; value: string; unit: string; timeScope: string; geography: string; missingContext: string[]; }
 export interface LogicAnalysis { conclusion: string; explicitPremises: string[]; implicitAssumptions: string[]; reasoningGaps: string[]; alternativeExplanations: string[]; validityConditions: string[]; }
 export interface Evidence { title: string; url: string; publisher: string; snippet: string; grade: 'A'|'B'|'C'|'D'; }
@@ -66,17 +66,18 @@ export interface StoredPost extends XPost {
   investmentReview?: InvestmentReview;
   overallResult?: string; limitations?: string[]; error?: string;
   flashSentAt?: string; reportSentAt?: string;
+  translationSentAt?: string;
   pushErrors?: string[];
 }
 
 export interface AppLog { id: string; at: string; level: 'info'|'warn'|'error'; component: string; message: string; }
-export interface AppData { version: 2; settings: AppSettings; accounts: MonitorAccount[]; posts: StoredPost[]; logs: AppLog[]; usage: Record<string, number>; dailySummaryDates: string[]; }
+export interface AppData { version: 3; settings: AppSettings; accounts: MonitorAccount[]; posts: StoredPost[]; logs: AppLog[]; usage: Record<string, number>; dailySummaryDates: string[]; }
 export type XSource = 'official_x' | 'twscrape';
 export interface RuntimeStatus { running: boolean; collector: 'unknown'|'healthy'|'error'; configured: boolean; activeSource?: XSource; lastCycleAt?: string; activeJobs: number; }
 
 export const DEFAULT_SETTINGS: AppSettings = {
-  pollIntervalSec: 60, openaiBaseUrl: 'https://api.openai.com/v1',
-  translationModel: 'gpt-5.6-luna', analysisModel: 'gpt-5.6',
+  pollIntervalSec: 600, openaiBaseUrl: 'https://api.openai.com/v1',
+  translationModel: 'gpt-5.6-luna',
   timezone: 'Asia/Shanghai', autoStart: false, launchMinimized: false,
   includeReplies: false, includeReposts: false, dailyModelLimit: 200, maxAccounts: 20,
   realtimeWebhookEnabled: true, groupDailySummaryEnabled: true, dailySummaryTime: '18:30'

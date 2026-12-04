@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { AppData, AppLog, AppSettings, DEFAULT_SETTINGS, MonitorAccount, SecretSettings, StoredPost } from './types.js';
 
 const EMPTY_SECRETS: SecretSettings = {
-  openaiApiKey: '', wecomWebhookUrl: '', xOfficialBearerToken: '',
+  openaiApiKey: '', feishuWebhookUrl: '', feishuSignSecret: '', xOfficialBearerToken: '',
   xCookieHeader: '', xAccountAlias: 'desktop-monitor'
 };
 
@@ -23,21 +23,30 @@ export class DataStore {
   async init() {
     await mkdir(dirname(this.dataPath), { recursive: true });
     try { this.data = JSON.parse(await readFile(this.dataPath, 'utf8')) as AppData; }
-    catch { this.data = { version: 2, settings: DEFAULT_SETTINGS, accounts: [], posts: [], logs: [], usage: {}, dailySummaryDates: [] }; await this.persist(); }
-    this.data.version = 2;
-    const legacySettings = this.data.settings as AppSettings & { realtimeWeComAppEnabled?: boolean };
+    catch { this.data = { version: 3, settings: DEFAULT_SETTINGS, accounts: [], posts: [], logs: [], usage: {}, dailySummaryDates: [] }; await this.persist(); }
+    this.data.version = 3;
+    const legacySettings = this.data.settings as AppSettings & { realtimeWeComAppEnabled?: boolean; analysisModel?: string };
     this.data.settings = {
       ...DEFAULT_SETTINGS,
       ...this.data.settings,
-      realtimeWebhookEnabled: legacySettings.realtimeWebhookEnabled ?? legacySettings.realtimeWeComAppEnabled ?? true
+      realtimeWebhookEnabled: legacySettings.realtimeWebhookEnabled ?? legacySettings.realtimeWeComAppEnabled ?? true,
+      pollIntervalSec: 600
     };
-    delete (this.data.settings as AppSettings & { realtimeWeComAppEnabled?: boolean }).realtimeWeComAppEnabled;
+    delete (this.data.settings as typeof legacySettings).realtimeWeComAppEnabled;
+    delete (this.data.settings as typeof legacySettings).analysisModel;
+    for (const account of this.data.accounts) {
+      if (account.intervalSec !== 600) {
+        account.intervalSec = 600;
+        delete account.nextPollAt; // 升级后立即抓取一次，之后每 10 分钟抓取。
+      }
+    }
     this.data.dailySummaryDates = this.data.dailySummaryDates || [];
+    await this.persist();
   }
 
   snapshot(): AppData { return structuredClone(this.data); }
   getSettings(): AppSettings { return structuredClone(this.data.settings); }
-  async saveSettings(value: Partial<AppSettings>) { this.data.settings = { ...this.data.settings, ...value }; await this.persist(); }
+  async saveSettings(value: Partial<AppSettings>) { this.data.settings = { ...this.data.settings, ...value, pollIntervalSec:600 }; await this.persist(); }
 
   async getSecrets(): Promise<SecretSettings> {
     try {
@@ -45,7 +54,7 @@ export class DataStore {
       if (!safeStorage.isEncryptionAvailable()) return EMPTY_SECRETS;
       const raw = JSON.parse(safeStorage.decryptString(bytes)) as Partial<SecretSettings>;
       return {
-        openaiApiKey:raw.openaiApiKey || '', wecomWebhookUrl:raw.wecomWebhookUrl || '',
+        openaiApiKey:raw.openaiApiKey || '', feishuWebhookUrl:raw.feishuWebhookUrl || '', feishuSignSecret:raw.feishuSignSecret || '',
         xOfficialBearerToken:raw.xOfficialBearerToken || '', xCookieHeader:raw.xCookieHeader || '',
         xAccountAlias:raw.xAccountAlias || 'desktop-monitor'
       };
@@ -62,11 +71,11 @@ export class DataStore {
     if (!username || !/^[A-Za-z0-9_]{1,15}$/.test(username)) throw new Error('X 用户名格式无效');
     if (this.data.accounts.some(a => a.username.toLowerCase() === username.toLowerCase())) throw new Error('该账号已存在');
     if (this.data.accounts.length >= this.data.settings.maxAccounts) throw new Error(`最多可添加 ${this.data.settings.maxAccounts} 个账号`);
-    const account: MonitorAccount = { id: randomUUID(), username, displayName: input.displayName || '', enabled: true, includeReplies: input.includeReplies ?? false, includeReposts: input.includeReposts ?? false, includeQuotes: input.includeQuotes ?? true, intervalSec: input.intervalSec ?? this.data.settings.pollIntervalSec, consecutiveFailures: 0 };
+    const account: MonitorAccount = { id: randomUUID(), username, displayName: input.displayName || '', enabled: true, includeReplies: input.includeReplies ?? false, includeReposts: input.includeReposts ?? false, includeQuotes: input.includeQuotes ?? true, intervalSec: 600, consecutiveFailures: 0 };
     this.data.accounts.push(account); await this.persist(); return account;
   }
 
-  async updateAccount(id: string, patch: Partial<MonitorAccount>) { const a = this.data.accounts.find(x => x.id === id); if (!a) throw new Error('账号不存在'); Object.assign(a, patch); await this.persist(); return a; }
+  async updateAccount(id: string, patch: Partial<MonitorAccount>) { const a = this.data.accounts.find(x => x.id === id); if (!a) throw new Error('账号不存在'); Object.assign(a, patch, { intervalSec:600 }); await this.persist(); return a; }
   async deleteAccount(id: string) { this.data.accounts = this.data.accounts.filter(x => x.id !== id); await this.persist(); }
   getAccount(id: string) { return this.data.accounts.find(x => x.id === id); }
 
